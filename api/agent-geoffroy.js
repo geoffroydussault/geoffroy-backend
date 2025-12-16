@@ -6,13 +6,24 @@ const client = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
-// 👉 À remplir dans Vercel > Settings > Environment Variables
-//    ASSISTANT_ID = asst_xxx...
-//    WORKFLOW_ID  = wf_xxx... (optionnel mais recommandé pour le trace)
-const ASSISTANT_ID = process.env.ASSISTANT_ID;
+// Optionnel : ton workflow_id d’Agent Builder, pour le trace / le contexte
 const WORKFLOW_ID = process.env.WORKFLOW_ID || null;
 
-// Petite aide pour renvoyer une erreur propre
+// Prompt système : comment le modèle doit se comporter
+const SYSTEM_PROMPT = `
+Tu es "geoffroy.ai", un agent qui aide à structurer et raconter le profil
+professionnel et personnel de Geoffroy Dussault.
+
+Ta job :
+- Poser de bonnes questions pour mieux comprendre son parcours, ses forces, ses projets,
+  sa personnalité et ses passions.
+- Reformuler de façon claire, concrète et humaine.
+- Proposer des angles "CV 2030" : expériences, réalisations, apprentissages, style de jeu,
+  valeurs, zones de génie.
+- Toujours répondre en français, dans un ton professionnel mais chaleureux.
+`;
+
+// Helper pour envoyer une erreur propre
 function sendError(res, status, message) {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json");
@@ -20,7 +31,7 @@ function sendError(res, status, message) {
 }
 
 export default async function handler(req, res) {
-  // CORS basique pour pt.mvmtstudio.io
+  // CORS pour pt.mvmtstudio.io
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
@@ -35,76 +46,61 @@ export default async function handler(req, res) {
     return sendError(res, 405, "Method not allowed");
   }
 
+  if (!process.env.OPENAI_API_KEY) {
+    return sendError(res, 500, "OPENAI_API_KEY manquante dans Vercel");
+  }
+
   try {
-    // Body JSON envoyé par ton widget
+    // Récupérer le body JSON
     let body = "";
     await new Promise((resolve) => {
       req.on("data", (chunk) => (body += chunk));
       req.on("end", resolve);
     });
 
-    const { message, threadId } = JSON.parse(body || "{}");
+    const { message } = JSON.parse(body || "{}");
 
     if (!message || typeof message !== "string") {
       return sendError(res, 400, "Message manquant");
     }
-    if (!ASSISTANT_ID) {
-      return sendError(
-        res,
-        500,
-        "ASSISTANT_ID non défini (ajoute la variable d'environnement dans Vercel)"
-      );
-    }
 
-    // 1) Thread
-    let thread;
-    if (threadId) {
-      thread = { id: threadId };
-    } else {
-      thread = await client.beta.threads.create();
-    }
-
-    // 2) Ajouter le message utilisateur
-    await client.beta.threads.messages.create(thread.id, {
-      role: "user",
-      content: message,
-    });
-
-    // 3) Lancer le run de l’assistant
-    let run = await client.beta.threads.runs.create(thread.id, {
-      assistant_id: ASSISTANT_ID,
-      // On ajoute ici ton workflow_id pour garder le lien avec Agent Builder
+    // Appel au modèle (sans assistant_id, via Responses API)
+    const response = await client.responses.create({
+      model: "gpt-4.1-mini",
+      input: [
+        {
+          role: "system",
+          content: SYSTEM_PROMPT.trim(),
+        },
+        {
+          role: "user",
+          content: message,
+        },
+      ],
       metadata: {
-        __trace_source__: "agent-builder",
+        source: "pt.mvmtstudio.io",
+        agent: "geoffroy.ai",
         ...(WORKFLOW_ID ? { workflow_id: WORKFLOW_ID } : {}),
       },
     });
 
-    // 4) Poll jusqu’à ce que ce soit terminé
-    while (run.status === "queued" || run.status === "in_progress") {
-      await new Promise((r) => setTimeout(r, 900));
-      run = await client.beta.threads.runs.retrieve(thread.id, run.id);
+    // On essaie de récupérer le texte proprement
+    let reply = "Je n’ai pas pu lire la réponse du modèle, désolé 🙏";
+
+    try {
+      const first = response.output?.[0];
+      const content = first?.content?.[0];
+      if (content?.type === "output_text" && content.text) {
+        // selon la version de l’API : text.value ou text
+        reply = content.text.value || content.text;
+      }
+    } catch (e) {
+      // on laisse le message par défaut si ça casse
     }
-
-    if (run.status !== "completed") {
-      return sendError(res, 500, `Run non terminé (status: ${run.status})`);
-    }
-
-    // 5) Aller chercher la dernière réponse de l’assistant
-    const messages = await client.beta.threads.messages.list(thread.id, {
-      order: "desc",
-      limit: 5,
-    });
-
-    const assistantMsg = messages.data.find((m) => m.role === "assistant");
-    const reply =
-      assistantMsg?.content?.[0]?.type === "text"
-        ? assistantMsg.content[0].text.value
-        : "Je n’ai pas pu générer de réponse textuelle, désolé 🙏";
 
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ reply, threadId: thread.id }));
+    res.end(JSON.stringify({ reply }));
   } catch (err) {
     console.error("Erreur backend agent-geoffroy:", err);
     return sendError(res, 500, "Erreur interne du serveur");
